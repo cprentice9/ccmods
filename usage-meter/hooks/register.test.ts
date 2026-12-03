@@ -31,19 +31,21 @@ const SUMMARY = { role: 'user' as const, text: 'Summary of the conversation so f
 // Stands in for the engine beneath the plugin: each fetch answers with the
 // next response, the last one repeating, and the desktop tool is listed only
 // when `hasTool` says so. A test changes `context` to move the engine's figure;
-// /context's estimate is always 30,000 tokens. `rateLimits` stands for the
+// /context's estimate is always 30,000 tokens, 3% of its window, and `raw` sets
+// the compaction window it names (the whole window when left out). `rateLimits` stands for the
 // windows the last response's headers reported.
 const engine = (on: On, responses: { status: number; text: string }[], hasTool = false) => {
   const fetched: { url: string; auth?: string }[] = []
-  const context: { window: number; tokens?: number; percent?: number } = { window: 1_000_000, tokens: 110_000, percent: 11 }
+  const context: { window: number; tokens?: number; percent?: number; raw?: number } = { window: 1_000_000, tokens: 110_000, percent: 11 }
   const rateLimits: { kind: string; percentUsed: number }[] = []
   const clock = mock.clock(on, { now: 1_000_000 })
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
   on('session.compact', () => ({ messages: [SUMMARY] }))
   on('session.measure', (_$, e) => ({ changed: e.changed }))
   on('session.usage', (_$, e) => {
-    const breakdown = e?.breakdown ? { breakdown: { totalTokens: 30_000 } as never } : {}
-    return { value: { startedAt: 0, context: { ...context, ...breakdown }, rateLimits } }
+    const { raw, ...live } = context
+    const breakdown = e?.breakdown ? { breakdown: { totalTokens: 30_000, percentage: 3, rawMaxTokens: raw ?? context.window } as never } : {}
+    return { value: { startedAt: 0, context: { ...live, ...breakdown }, rateLimits } }
   })
   on('session.authorize', () => ({ value: { handle: 'h1', kind: 'bearer' } }))
   on('tool.list', () => ({ value: hasTool ? [{ name: USAGE_TOOL }] : [] }) as never)
@@ -152,7 +154,7 @@ test('each response inside a turn moves the meters before the turn ends', async 
   const { clock, context, rateLimits } = engine(on, [{ status: 200, text: JSON.stringify(BODY) }])
   await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
 
-  context.percent = 12
+  Object.assign(context, { tokens: 120_000, percent: 12 })
   rateLimits.push({ kind: 'five_hour', percentUsed: 46.4 }, { kind: 'seven_day', percentUsed: 29 })
   const stream = $.turn.step({ turnId: 't1', index: 0, model: 'claude-fable-5-2', messageCount: 1 })
   while (!(await stream.next()).done);
@@ -236,4 +238,12 @@ test('Turn counts the output tokens of the latest turn, subagents included', asy
   // The next main turn starts over.
   await $.turn.start({ text: 'again', turnId: 't2' })
   expect(await spinner()).toBe('…')
+})
+
+test('Context measures against the compaction window, as the app does', async ($, on) => {
+  const { context } = engine(on, [{ status: 200, text: JSON.stringify(BODY) }])
+  // 110,000 tokens is 14% of an 800k model window but 28% of a 400k compaction window.
+  Object.assign(context, { window: 800_000, percent: 14, raw: 400_000 })
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  expect(await shows($, ['28%', '14%'])).toEqual(['28%', undefined])
 })

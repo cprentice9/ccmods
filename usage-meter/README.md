@@ -5,7 +5,7 @@ A row above the prompt with your plan limits and the session's context.
 ## What it shows
 
 - 5-hour, Weekly and Fable weekly: how much of each plan limit you've used. A model's weekly row shows only when your plan has one.
-- Context: how full this session's context window is.
+- Context: how full this session's context window is, measured against the compaction window as the app's own meter and `/context` measure it. That window can be smaller than the model's: a 1M model may run in 400k.
 
 Each meter is centered in an equal share of the row's width, a quarter with four. In the desktop app each percentage has a small meter beside it, drawn like the context meter in the app's environment menu. Terminals show the percentages alone.
 

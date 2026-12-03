@@ -57,10 +57,25 @@ const raise = (rows: UsageMeter[] | null, limits: SessionUsage['rateLimits']) =>
   })
 }
 
+// The engine's percent is over the model's whole window, but the app's meter
+// and /context measure against the compaction window, which can be smaller
+// (400k of a 1M model). The breakdown names it; it is read once for each
+// whole window the engine reports, so a model switch reads it again.
+let compactWindow: { window: number; raw: number } | undefined
+
+async function contextFill($: EngineInterface, c: SessionUsage['context']) {
+  if (c.tokens === undefined) return c.percent
+  if (compactWindow?.window !== c.window) {
+    const raw = (await $.session.usage({ breakdown: 'summary' })).context.breakdown?.rawMaxTokens
+    compactWindow = { window: c.window, raw: raw || c.window }
+  }
+  return Math.round((c.tokens / compactWindow.raw) * 100)
+}
+
 // Shows the engine's figures as they stand. Context is the main thread's.
 async function show($: EngineInterface, u: Pick<SessionUsage, 'context' | 'rateLimits'>, isMain: boolean) {
-  const percent = u.context.percent
-  if (isMain && percent !== undefined) await update($, context, () => percent)
+  const percent = isMain ? await contextFill($, u.context) : undefined
+  if (percent !== undefined) await update($, context, () => percent)
   if (u.rateLimits.length) await update($, meters, m => raise(m, u.rateLimits))
 }
 
@@ -129,8 +144,7 @@ function afterCompact($: EngineInterface, before: number | undefined) {
     const { context: c } = await $.session.usage()
     if (c.percent === before && ++tries < 40) return
     watch.cancel()
-    const { breakdown } = c.percent === undefined ? (await $.session.usage({ breakdown: 'summary' })).context : c
-    const fill = c.percent ?? (breakdown && Math.round((breakdown.totalTokens / c.window) * 100))
+    const fill = c.tokens !== undefined ? await contextFill($, c) : (await $.session.usage({ breakdown: 'summary' })).context.breakdown?.percentage
     if (fill !== undefined) await update($, context, () => fill)
   }
 }
@@ -139,7 +153,8 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const r = await next(e)
     const { context: c } = await $.session.usage()
-    await update($, context, () => c.percent ?? null)
+    const fill = await contextFill($, c).catch(() => c.percent)
+    await update($, context, () => fill ?? null)
     await refresh($).catch(() => {})
     timer ??= $.clock.every(POLL_MS, () => {
       refresh($).catch(() => {})
